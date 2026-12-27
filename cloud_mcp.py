@@ -476,9 +476,16 @@ def _recent_items(items, days):
 def _embedded_metric_items(metric, outer_items):
     source_key, value_key = ("hrv", "heartRateVarValue")
     result = []
-    for outer_index, outer in enumerate(outer_items):
+    for outer in outer_items:
         if not isinstance(outer, dict):
             continue
+        # The position of an interval changes as the sync window rolls forward.
+        # Only the point index within that interval is part of its identity.
+        start, modified = outer.get("startTimestamp"), outer.get("modifiedTimestamp")
+        if start is not None and modified is not None:
+            interval = f"{start}:{modified}"
+        else:
+            interval = hashlib.sha256(json.dumps(outer, sort_keys=True).encode()).hexdigest()
         for index, point in enumerate(outer.get("dataList") or []):
             if not isinstance(point, dict):
                 continue
@@ -494,8 +501,7 @@ def _embedded_metric_items(metric, outer_items):
                 "source": "physical_mental_detail",
             }
             row["display"] = point.get("display")
-            row["__cacheKey"] = (f"{metric}:{outer.get('startTimestamp')}:"
-                                  f"{outer.get('modifiedTimestamp')}:{outer_index}:{index}")
+            row["__cacheKey"] = f"{metric}:{interval}:{index}"
             result.append(row)
     return result
 
@@ -600,7 +606,7 @@ def cloud_sync(metric: MetricName, days: int = 7) -> dict:
         items = _recent_items(items, days)
     elif metric == "app_usage":
         import datetime as _dt
-        today = _dt.date.today()
+        today = _dt.datetime.now(BEIJING).date()
         for back in range(max(days, 1)):
             dint = int((today - _dt.timedelta(days=back)).strftime("%Y%m%d"))
             for flag in (0, 1):
@@ -629,9 +635,9 @@ def cloud_sync(metric: MetricName, days: int = 7) -> dict:
                     "httpError": r.get("http_error")}
     elif metric == "tumble":
         import datetime as _dt
-        today = _dt.date.today()
+        today = _dt.datetime.now(BEIJING).date()
         for back in range(max(days, 1)):
-            end = int(_dt.datetime.combine(today - _dt.timedelta(days=back), _dt.time.min).timestamp()*1000)
+            end = _beijing_day_window(today - _dt.timedelta(days=back))[0]
             r = _post(ep, {"timestamp": end}, auth)
             b = r.get("body") or {}
             if r.get("errorCode") == 0:
@@ -646,7 +652,7 @@ def cloud_sync(metric: MetricName, days: int = 7) -> dict:
         if r.get("errorCode") == 0 and isinstance(r.get("body"), list):
             items.extend(r["body"])
     else:
-        today0 = int(datetime.datetime.combine(datetime.date.today(), datetime.time.min).timestamp()*1000)
+        today0 = _first_day_timestamp(1)
         for d in range(days):
             start = today0 - (days-1-d)*86400000
             body = {"startTimestamp": start, "endTimestamp": start + 86399999}

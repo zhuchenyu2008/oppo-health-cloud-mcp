@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from .catalog import COMPOSITES
-from .storage import utc_now
+from .storage import BEIJING, utc_now
 
 log = logging.getLogger(__name__)
 
@@ -99,14 +99,20 @@ class SyncService:
                     key,
                     status="blocked_auth",
                     last_error_code="OPPO_AUTH_UNAVAILABLE",
-                    last_error_message="OPPO 认证文件缺失或格式无效",
+                    last_error_message="OPPO 认证缺失、格式无效或已过期，请重新授权",
                 )
 
     def _check_auth_file(self) -> bool:
         try:
             auth = self.legacy._load_auth()
-            return bool(auth.get("token") and auth.get("token_auth_id"))
-        except (OSError, ValueError, TypeError, AssertionError, AttributeError):
+            if not auth.get("token") or not auth.get("token_auth_id"):
+                return False
+            # Older exports omit expiry or use zero for an unknown lifetime.
+            expiry = int(auth.get("access_token_exp") or 0)
+            if expiry >= 10**12:
+                expiry //= 1000
+            return expiry == 0 or expiry > time.time()
+        except (OSError, ValueError, TypeError, OverflowError, AssertionError, AttributeError):
             return False
 
     async def shutdown(self) -> None:
@@ -142,7 +148,7 @@ class SyncService:
                 metric_key,
                 status="blocked_auth",
                 last_error_code="OPPO_AUTH_UNAVAILABLE",
-                last_error_message="OPPO 认证文件缺失或格式无效",
+                last_error_message="OPPO 认证缺失、格式无效或已过期，请重新授权",
             )
             return {"metric_key": metric_key, "status": "blocked_auth", "error_code": "OPPO_AUTH_UNAVAILABLE"}
         self._auth_ready = True
@@ -152,6 +158,11 @@ class SyncService:
         first = not bool(state.get("backfill_complete"))
         do_backfill = mode == "backfill" and first
         days = self.settings.initial_history_days if do_backfill else self.settings.fallback_lookback_days
+        if not do_backfill and state.get("last_success_at"):
+            # The last successful day may be incomplete after an outage.
+            last = datetime.fromisoformat(state["last_success_at"].replace("Z", "+00:00"))
+            gap = (datetime.now(BEIJING).date() - last.astimezone(BEIJING).date()).days + 1
+            days = max(days, min(gap, self.settings.retention_days, self.settings.initial_history_days))
         actual_mode = "backfill" if do_backfill else "incremental"
         self.repo.set_sync_state(
             metric_key,

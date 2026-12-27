@@ -9,6 +9,20 @@ from fastapi.testclient import TestClient
 from oppo_health.app import create_app
 
 
+def test_readiness_rechecks_oppo_expiry_without_network(settings, fake_legacy):
+    auth = fake_legacy._load_auth()
+    fake_legacy._load_auth = lambda: auth
+    with TestClient(create_app(settings, fake_legacy), base_url=settings.public_base_url) as client:
+        auth["access_token_exp"] = int(time.time() - 60)
+        response = client.get("/readyz")
+        assert response.status_code == 503
+        assert response.json()["checks"]["oppo_auth"] is False
+        assert client.get("/healthz").status_code == 200
+        auth["access_token_exp"] = str(int(time.time() * 1000) + 60_000)
+        assert client.get("/readyz").status_code == 200
+        assert not fake_legacy.calls
+
+
 def test_web_auth_and_read_only_mcp(settings, fake_legacy):
     app = create_app(settings, fake_legacy)
     with TestClient(app, base_url=settings.public_base_url) as client:

@@ -1,10 +1,12 @@
 import json
 import sqlite3
+from datetime import datetime, timedelta
 
+import cloud_mcp
 import pytest
 
 from oppo_health.catalog import build_catalog
-from oppo_health.storage import Repository
+from oppo_health.storage import BEIJING, Repository
 
 
 def test_empty_legacy_db_is_safe(fake_legacy, tmp_path):
@@ -43,7 +45,9 @@ def test_raw_cache_normalizes_idempotently_and_paginates(fake_legacy, tmp_path):
     legacy_path = tmp_path / "legacy.db"
     con = sqlite3.connect(legacy_path)
     con.execute("CREATE TABLE cloud_data(metric TEXT,date TEXT,payload TEXT,fetched_at INTEGER,PRIMARY KEY(metric,date))")
-    for day, value in (("20261020", 200), ("20261021", 321)):
+    today = datetime.now(BEIJING).date()
+    yesterday = today - timedelta(days=1)
+    for day, value in ((yesterday.strftime("%Y%m%d"), 200), (today.strftime("%Y%m%d"), 321)):
         con.execute("INSERT INTO cloud_data VALUES(?,?,?,?)", ("steps", day, json.dumps({"date": day, "steps": value}), 1))
     con.commit(); con.close()
     repo = Repository(tmp_path / "health.sqlite3", fake_legacy, catalog, legacy_path)
@@ -54,7 +58,7 @@ def test_raw_cache_normalizes_idempotently_and_paginates(fake_legacy, tmp_path):
     assert first["has_more"] is True
     second = repo.query_records(metric_key="steps", page_size=1, cursor=first["next_cursor"])
     assert len(second["records"]) == 1
-    assert second["records"][0]["local_date"] == "2026-10-20"
+    assert second["records"][0]["local_date"] == yesterday.isoformat()
     assert repo.overview(7)["records_in_window"] == 2
     with pytest.raises(ValueError, match="INVALID_CATEGORY"):
         repo.query_records(category="not-a-category")
@@ -62,6 +66,19 @@ def test_raw_cache_normalizes_idempotently_and_paginates(fake_legacy, tmp_path):
         repo.query_records(cursor="bad")
     with pytest.raises(ValueError, match="DATE_RANGE_EXCEEDED"):
         repo.query_records(start_date="2025-01-01", end_date="2026-01-01")
+
+def test_embedded_hrv_overlapping_windows_keep_each_point_once(monkeypatch, tmp_path):
+    raw = tmp_path / "raw.db"
+    monkeypatch.setattr(cloud_mcp, "CACHE_DB", str(raw))
+    repo = Repository(tmp_path / "health.db", cloud_mcp, build_catalog(cloud_mcp.MCP_METRIC_CHOICES), raw)
+    first = {"startTimestamp": 1792600000000, "modifiedTimestamp": 1792601000000, "dataList": [{"hrv": 31}]}
+    second = {"startTimestamp": 1792700000000, "modifiedTimestamp": 1792701000000,
+              "dataList": [{"hrv": 40, "startTimeOffset": 0}, {"hrv": 40, "startTimeOffset": 60}]}
+    for window in ([first, second], [second], [second, first]):
+        cloud_mcp._cache("hrv", cloud_mcp._embedded_metric_items("hrv", window))
+        assert repo.refresh_metric("hrv") == 3
+        assert repo.metric_count("hrv") == 3
+
 
 def test_structured_records_keep_full_fields_and_chinese_kind_label(fake_legacy, tmp_path):
     catalog = build_catalog(fake_legacy.MCP_METRIC_CHOICES)
